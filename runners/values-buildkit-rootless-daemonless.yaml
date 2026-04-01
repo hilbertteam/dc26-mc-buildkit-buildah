@@ -1,0 +1,146 @@
+# =============================================================================
+# GitLab Runner Helm values — BuildKit rootless daemonless
+# Проверка: buildctl-daemonless.sh без privileged=true на YC Managed K8s
+#
+# Гипотеза: BUILDKITD_FLAGS=--oci-worker-no-process-sandbox обходит
+# move_mount() и позволяет запустить daemonless без privileged.
+#
+# Установка:
+#   helm upgrade --install gitlab-runner-buildkit-rootless-daemonless gitlab/gitlab-runner \
+#     --namespace gitlab-runner \
+#     --values runners/values-buildkit-rootless-daemonless.yaml \
+#     --wait
+# =============================================================================
+
+imagePullPolicy: IfNotPresent
+
+gitlabUrl: "https://hilbertteam.gitlab.yandexcloud.net"
+runnerToken: "glrt-6oqZ4-gYklBVOaTlQuO-v286MQpwOjVzCnQ6Mwp1OjIQ.01.181bowk34"
+
+terminationGracePeriodSeconds: 3600
+concurrent: 10
+checkInterval: 30
+
+sessionServer:
+  enabled: false
+
+nodeSelector:
+  role: "infra"
+
+tolerations: []
+
+rbac:
+  create: true
+  clusterWideAccess: false
+  podSecurityPolicy:
+    enabled: false
+
+runners:
+  tags: "buildkit-rootless"
+
+  config: |
+    [[runners]]
+      name = "buildkit-rootless-daemonless-runner"
+      executor = "kubernetes"
+      output_limit = 20480
+      # Trade-off: K8s не поддерживает systempaths=unconfined, поэтому
+      # --oci-worker-no-process-sandbox обязателен. Следствие: buildkitd
+      # не может принудительно завершить зависшие процессы сборки.
+      environment = [
+        "FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true",
+        "BUILDKITD_FLAGS=--oci-worker-no-process-sandbox",
+        "HOME=/home/build",
+        "DOCKER_CONFIG=/home/build/.docker"
+      ]
+
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+
+        # Rootless образ содержит rootlesskit + buildkitd под UID 1000
+        image = "moby/buildkit:rootless"
+
+        # =========================================================
+        # КЛЮЧЕВОЕ: privileged=false — тестируем rootless daemonless
+        # --oci-worker-no-process-sandbox обходит move_mount() на YC
+        # =========================================================
+        privileged = false
+        allow_privilege_escalation = true
+        automount_service_account_token = false
+        cap_drop = ["ALL"]
+        cap_add  = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETGID", "SETUID", "SETFCAP"]
+
+        pull_policy = ["if-not-present", "always"]
+        poll_timeout = 600
+
+        builds_dir    = "/tmp/builds"
+        logs_base_dir = "/tmp"
+        scripts_base_dir = "/tmp"
+
+        pre_get_sources_script = "mkdir -p /home/build /home/build/.docker /tmp/builds"
+
+        [runners.kubernetes.node_selector]
+          role = "runner"
+
+        [runners.kubernetes.pod_annotations]
+          "container.apparmor.security.beta.kubernetes.io/build" = "unconfined"
+
+        # =========================================================
+        # SECURITY CONTEXT — rootless через user namespaces
+        # =========================================================
+        [runners.kubernetes.pod_security_context]
+          run_as_non_root = true
+          run_as_user     = 1000
+          run_as_group    = 1000
+          fs_group        = 1000
+
+        # =========================================================
+        # VOLUMES
+        # =========================================================
+
+        # Prerequisite на нодах: sysctl user.max_user_namespaces > 0
+        # (на YC Managed K8s проверить отдельно, иначе "no space left on device")
+        [[runners.kubernetes.volumes.empty_dir]]
+          name       = "build-home"
+          mount_path = "/home/build"
+
+        # buildkitd (rootless, HOME=/home/build) хранит state в
+        # /home/build/.local/share/buildkit — покрывается томом build-home выше.
+
+        # /dev/fuse — для fuse-overlayfs (модуль fuse должен быть загружен на ноде)
+        [[runners.kubernetes.volumes.host_path]]
+          name       = "fuse"
+          mount_path = "/dev/fuse"
+          host_path  = "/dev/fuse"
+
+        [[runners.kubernetes.volumes.empty_dir]]
+          name        = "buildkit-tmp"
+          mount_path  = "/tmp"
+          medium      = "Memory"
+          medium_size = "512Mi"
+
+        cpu_request    = "500m"
+        cpu_limit      = "1500m"
+        memory_request = "512Mi"
+        memory_limit   = "1500Mi"
+
+        cpu_limit_overwrite_max_allowed    = "1800m"
+        memory_limit_overwrite_max_allowed = "1800Mi"
+
+        [[runners.kubernetes.pod_spec]]
+          name = "build-seccomp-unconfined"
+          patch_type = "strategic"
+          patch = '''
+            containers:
+            - name: build
+              securityContext:
+                seccompProfile:
+                  type: Unconfined
+          '''
+
+resources:
+  requests:
+    memory: "128Mi"
+    cpu:    "100m"
+  limits:
+    memory: "256Mi"
+    cpu:    "200m"

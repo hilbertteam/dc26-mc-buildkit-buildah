@@ -1,0 +1,36 @@
+# Простой Dockerfile для быстрого тестирования
+# Используйте этот файл для первого теста Buildah/BuildKit
+
+FROM alpine:3.19
+
+LABEL maintainer="DevSecOps Team"
+LABEL org.opencontainers.image.description="Test image for CI/CD demo"
+
+# Установка базовых пакетов
+RUN apk add --no-cache \
+    curl \
+    jq \
+    ca-certificates
+
+# Создаём непривилегированного пользователя
+RUN adduser -D -u 1000 appuser
+
+# Рабочая директория
+WORKDIR /app
+
+# Копируем тестовый скрипт
+COPY --chown=appuser:appuser entrypoint.sh /app/
+
+# Права на выполнение
+RUN chmod +x /app/entrypoint.sh
+
+# Переключаемся на непривилегированного пользователя
+USER appuser
+
+# Healthcheck
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/entrypoint.sh"]

@@ -1,0 +1,225 @@
+# =============================================================================
+# buildkitd — StatefulSet + Service для daemon режима BuildKit
+# Мастер-класс: Buildah vs BuildKit для rootless сборки образов
+#
+# Деплоится один раз в namespace gitlab-runner.
+# GitLab Runner job pods подключаются через Service buildkitd:1234.
+#
+# Применение:
+#   # 1. Сгенерировать mTLS сертификаты:
+#   ./runners/gen-tls.sh
+#
+#   # 2. Задеплоить:
+#   kubectl apply -f runners/buildkitd.yaml -n gitlab-runner
+#
+# Проверка:
+#   kubectl get pods -n gitlab-runner -l app=buildkitd
+#   kubectl logs -n gitlab-runner -l app=buildkitd
+# =============================================================================
+
+---
+# =============================================================================
+# ServiceAccount — изолированный SA без доступа к K8s API
+# buildkitd не нуждается в управлении ресурсами кластера.
+# automountServiceAccountToken: false — не монтировать K8s API token в pod.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: buildkitd
+  namespace: gitlab-runner
+automountServiceAccountToken: false
+
+---
+# =============================================================================
+# NetworkPolicy — ingress + egress для buildkitd
+# Calico поддерживает egress правила и ipBlock.except.
+#
+# Ingress: TCP:1234 только из namespace gitlab-runner
+# Egress:  весь исходящий трафик разрешён, кроме metadata service.
+#          RUN-контейнеры разделяют сетевой namespace buildkitd-pod-а,
+#          поэтому egress-правила действуют и на них.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: buildkitd
+  namespace: gitlab-runner
+spec:
+  podSelector:
+    matchLabels:
+      app: buildkitd
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # TCP:1234 только от pod-ов внутри namespace gitlab-runner
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 1234
+  egress:
+    # DNS — обязателен для резолвинга registry, apt, npm и т.д.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Весь исходящий TCP/UDP кроме metadata service.
+    # 169.254.169.254 — YC / GCP / Azure IMDS (IAM токены ноды).
+    # 169.254.170.2   — AWS ECS credentials endpoint.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 169.254.170.2/32
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: buildkitd
+  namespace: gitlab-runner
+  labels:
+    app: buildkitd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: buildkitd
+  serviceName: buildkitd
+
+  template:
+    metadata:
+      labels:
+        app: buildkitd
+
+    spec:
+      serviceAccountName: buildkitd
+
+      # fsGroup: kubelet chown-ит secret volumes в GID 1000,
+      # иначе файлы принадлежат root и UID 1000 не может их читать.
+      securityContext:
+        fsGroup: 1000
+
+      # Направляем на node pool infra
+      nodeSelector:
+        role: "infra"
+
+      containers:
+        - name: buildkitd
+          # Rootless образ — содержит rootlesskit, newuidmap, fuse-overlayfs.
+          # Пинирован по digest — защита от supply chain атак.
+          image: moby/buildkit:v0.28.0-rootless@sha256:7e25e7837eb1645d30b18f4b0d6a8889ee5752effe290c7e985eabc3c3c07a78
+
+          args:
+            - --addr
+            - unix:///run/user/1000/buildkit/buildkitd.sock
+            - --addr
+            - tcp://0.0.0.0:1234
+            # mTLS — сервер проверяет клиентский сертификат (mutual TLS)
+            - --tlscacert
+            - /certs/ca.pem
+            - --tlscert
+            - /certs/server.pem
+            - --tlskey
+            - /certs/server-key.pem
+            # Обходит move_mount() — не создаёт PID namespace для RUN-контейнеров.
+            # Необходим на YC Managed K8s. Trade-off: RUN могут ptrace buildkitd.
+            # Подробнее: docs/buildkitd-security.md слайд 9
+            - --oci-worker-no-process-sandbox
+
+          ports:
+            - containerPort: 1234
+              protocol: TCP
+
+          # =========================================================
+          # SECURITY CONTEXT — rootless, без privileged: true
+          # Нет ни одного privileged pod-а в кластере.
+          # =========================================================
+          securityContext:
+            privileged: false
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: true   # нужен для newuidmap/newgidmap
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+
+          # Probes через unix socket — не требуют TLS
+          readinessProbe:
+            exec:
+              command:
+                - buildctl
+                - --addr
+                - unix:///run/user/1000/buildkit/buildkitd.sock
+                - debug
+                - workers
+            initialDelaySeconds: 10
+            periodSeconds: 30
+
+          livenessProbe:
+            exec:
+              command:
+                - buildctl
+                - --addr
+                - unix:///run/user/1000/buildkit/buildkitd.sock
+                - debug
+                - workers
+            initialDelaySeconds: 15
+            periodSeconds: 60
+            failureThreshold: 3
+
+          # =========================================================
+          # VOLUMES — кеш buildkitd (переживает рестарты pod)
+          # =========================================================
+          volumeMounts:
+            # Обязателен на managed K8s: дефолтный VOLUME образа монтируется
+            # с nosuid,nodev, что ломает rootless snapshotter.
+            - name: buildkitd-storage
+              mountPath: /home/user/.local/share/buildkit
+            - name: server-tls
+              mountPath: /certs
+              readOnly: true
+
+          # =========================================================
+          # RESOURCES — buildkitd pod несёт всю нагрузку сборки
+          # ng-runner: 2 CPU / 2 GB RAM
+          # =========================================================
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1500Mi"
+
+      volumes:
+        - name: buildkitd-storage
+          emptyDir: {}
+        - name: server-tls
+          secret:
+            secretName: buildkitd-server-tls
+            defaultMode: 0440  # root:root r--r----- — UID 1000 читает через group
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: buildkitd
+  namespace: gitlab-runner
+  labels:
+    app: buildkitd
+spec:
+  selector:
+    app: buildkitd
+  ports:
+    - port: 1234
+      targetPort: 1234
+      protocol: TCP
+  # ClusterIP — доступен только внутри кластера (job pods в том же namespace)
+  type: ClusterIP

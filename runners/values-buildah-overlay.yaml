@@ -1,0 +1,125 @@
+# =============================================================================
+# GitLab Runner Helm values — Buildah + fuse-overlayfs (ускоренный режим)
+# =============================================================================
+
+imagePullPolicy: IfNotPresent
+
+gitlabUrl: "https://hilbertteam.gitlab.yandexcloud.net"
+
+runnerToken: "glrt-uhMK9DYE5B4ergMOlsiogW86MQpwOjVzCnQ6Mwp1OjIQ.01.181a5f0a9"
+
+terminationGracePeriodSeconds: 3600
+concurrent: 10
+checkInterval: 30
+
+sessionServer:
+  enabled: false
+
+nodeSelector:
+  role: "infra"
+
+tolerations: []
+
+rbac:
+  create: true
+  clusterWideAccess: false
+  podSecurityPolicy:
+    enabled: false
+
+runners:
+  tags: "buildah-overlay"
+
+  config: |
+    [[runners]]
+      name = "buildah-overlay-runner"
+      executor = "kubernetes"
+      output_limit = 20480
+      environment = [
+        "FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true",
+        "STORAGE_DRIVER=overlay",
+        "BUILDAH_ISOLATION=chroot",
+        "BUILDAH_LAYERS=true",
+        "HOME=/home/build",
+        "XDG_RUNTIME_DIR=/tmp/xdg"
+      ]
+
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+
+        image = "quay.io/buildah/stable"
+
+        privileged = false
+        allow_privilege_escalation = true
+        automount_service_account_token = false
+        cap_drop = ["ALL"]
+        cap_add = ["SETUID", "SETGID"]
+
+        pull_policy = ["if-not-present", "always"]
+        poll_timeout = 600
+
+        builds_dir    = "/tmp/builds"
+        logs_base_dir = "/tmp"
+        scripts_base_dir = "/tmp"
+
+        pre_get_sources_script = "mkdir -p /home/build /home/build/.config/containers /home/build/.local/share/containers /tmp/xdg /tmp/builds && chmod 700 /home/build /tmp/xdg"
+
+        [runners.kubernetes.node_selector]
+          role = "runner"
+
+        [runners.kubernetes.pod_annotations]
+          "container.apparmor.security.beta.kubernetes.io/build" = "unconfined"
+
+        [runners.kubernetes.pod_security_context]
+          run_as_non_root = true
+          run_as_user = 1000
+          run_as_group = 1000
+          fs_group = 1000
+
+        # /dev/fuse — для fuse-overlayfs (модуль fuse должен быть загружен на ноде)
+        [[runners.kubernetes.volumes.host_path]]
+          name       = "fuse-device"
+          mount_path = "/dev/fuse"
+          host_path  = "/dev/fuse"
+
+        # Writable HOME для rootless Buildah storage/config
+        [[runners.kubernetes.volumes.empty_dir]]
+          name       = "build-home"
+          mount_path = "/home/build"
+
+        # Container storage (overlay слои)
+        [[runners.kubernetes.volumes.empty_dir]]
+          name       = "buildah-store"
+          mount_path = "/var/lib/containers"
+
+        # Writable /tmp для XDG_RUNTIME_DIR, scripts, logs, builds
+        [[runners.kubernetes.volumes.empty_dir]]
+          name       = "tmp-dir"
+          mount_path = "/tmp"
+
+        cpu_request    = "500m"
+        cpu_limit      = "1500m"
+        memory_request = "512Mi"
+        memory_limit   = "1500Mi"
+
+        cpu_limit_overwrite_max_allowed    = "1800m"
+        memory_limit_overwrite_max_allowed = "1800Mi"
+
+        # Seccomp через pod_spec patch — не deprecated (Kubernetes 1.19+)
+        [[runners.kubernetes.pod_spec]]
+          name = "build-seccomp-unconfined"
+          patch_type = "strategic"
+          patch = '''
+            containers:
+            - name: build
+              securityContext:
+                seccompProfile:
+                  type: Unconfined
+          '''
+
+resources:
+  requests:
+    memory: "128Mi"
+    cpu: "100m"
+  limits:
+    memory: "256Mi"
+    cpu: "200m"

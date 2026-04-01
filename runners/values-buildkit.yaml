@@ -1,0 +1,120 @@
+# =============================================================================
+# GitLab Runner Helm values — BuildKit daemonless (privileged)
+# Мастер-класс: Buildah vs BuildKit для rootless сборки образов
+#
+# Целевой кластер : tsy-cluster (Yandex Managed Kubernetes)
+# Node pool       : ng-runner  (auto-scale 0-1 nodes)
+# Helm release    : gitlab-runner-buildkit
+# Namespace       : gitlab-runner
+#
+# Установка:
+#   helm upgrade --install gitlab-runner-buildkit gitlab/gitlab-runner \
+#     --namespace gitlab-runner \
+#     --values runners/values-buildkit.yaml \
+#     --wait
+#
+# ВНИМАНИЕ (security trade-off):
+#   BuildKit daemonless требует privileged=true для mount namespaces.
+#   Риск снижается изолированным node pool (ng-runner) и preemptible-нодами.
+#   Для production используйте отдельный кластер или BuildKit daemon режим.
+# =============================================================================
+
+imagePullPolicy: IfNotPresent
+
+gitlabUrl: "https://hilbertteam.gitlab.yandexcloud.net"
+
+runnerToken: "glrt-RjTHgzZz6qhdHGMRVbepI286MQpwOjVzCnQ6Mwp1OjIQ.01.180cx0knx"
+
+terminationGracePeriodSeconds: 3600
+concurrent: 10
+checkInterval: 30
+
+sessionServer:
+  enabled: false
+
+nodeSelector:
+  role: "infra"
+
+tolerations: []
+
+rbac:
+  create: true
+  clusterWideAccess: false
+  podSecurityPolicy:
+    enabled: false
+
+runners:
+  tags: "buildkit"
+
+  config: |
+    [[runners]]
+      name = "buildkit-runner"
+      executor = "kubernetes"
+      output_limit = 20480
+      environment = [
+        "FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true",
+        "HOME=/home/build",
+        "DOCKER_CONFIG=/home/build/.docker"
+      ]
+
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+
+        # buildctl-daemonless.sh — запускает buildkitd внутри контейнера.
+        # Требует privileged=true для mount namespaces.
+        image = "moby/buildkit:latest"
+
+        # =========================================================
+        # КЛЮЧЕВОЕ: privileged=true для daemonless BuildKit
+        # UID 0 (root) — buildctl-daemonless.sh запускает buildkitd напрямую
+        # =========================================================
+        privileged = true
+        automount_service_account_token = false
+
+        pull_policy = ["if-not-present", "always"]
+        poll_timeout = 600
+
+        builds_dir    = "/tmp/builds"
+        logs_base_dir = "/tmp"
+        scripts_base_dir = "/tmp"
+
+        pre_get_sources_script = "mkdir -p /home/build /home/build/.docker /tmp/builds"
+
+        [runners.kubernetes.node_selector]
+          role = "runner"
+
+        # =========================================================
+        # VOLUMES
+        # =========================================================
+
+        [[runners.kubernetes.volumes.empty_dir]]
+          name       = "build-home"
+          mount_path = "/home/build"
+
+        # BuildKit state: кеш слоёв и метаданные сборки
+        [[runners.kubernetes.volumes.empty_dir]]
+          name       = "buildkit-lib"
+          mount_path = "/var/lib/buildkit"
+
+        # /tmp в памяти — ускоряет работу buildkitd
+        [[runners.kubernetes.volumes.empty_dir]]
+          name        = "buildkit-tmp"
+          mount_path  = "/tmp"
+          medium      = "Memory"
+          medium_size = "512Mi"
+
+        cpu_request    = "500m"
+        cpu_limit      = "1500m"
+        memory_request = "512Mi"
+        memory_limit   = "1500Mi"
+
+        cpu_limit_overwrite_max_allowed    = "1800m"
+        memory_limit_overwrite_max_allowed = "1800Mi"
+
+resources:
+  requests:
+    memory: "128Mi"
+    cpu:    "100m"
+  limits:
+    memory: "256Mi"
+    cpu:    "200m"

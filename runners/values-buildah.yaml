@@ -1,0 +1,125 @@
+# =============================================================================
+# GitLab Runner Helm values — Buildah (rootless, non-privileged, chroot + vfs)
+# =============================================================================
+
+imagePullPolicy: IfNotPresent
+
+gitlabUrl: "https://hilbertteam.gitlab.yandexcloud.net"
+
+# Лучше хранить токен в Secret, а не в values.yaml.
+# Здесь оставлен placeholder.
+runnerToken: "glrt-Rm9zn1mz1ytuTzT6VhDBh286MQpwOjVzCnQ6Mwp1OjIQ.01.180sjg67k"
+
+terminationGracePeriodSeconds: 3600
+concurrent: 10
+checkInterval: 30
+
+sessionServer:
+  enabled: false
+
+nodeSelector:
+  role: "infra"
+
+tolerations: []
+
+rbac:
+  create: true
+  clusterWideAccess: false
+  podSecurityPolicy:
+    enabled: false
+
+runners:
+  tags: "buildah"
+
+  config: |
+    [[runners]]
+      name = "buildah-runner"
+      executor = "kubernetes"
+      output_limit = 20480
+      environment = [
+        "FF_USE_ADVANCED_POD_SPEC_CONFIGURATION=true",
+        "STORAGE_DRIVER=vfs",
+        "BUILDAH_ISOLATION=chroot",
+        "BUILDAH_LAYERS=true",
+        "HOME=/home/build",
+        "XDG_RUNTIME_DIR=/tmp/xdg"
+      ]
+
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+
+        # Должен быть именно кастомный image, собранный по tutorial GitLab:
+        # - FROM quay.io/buildah/stable
+        # - /etc/subuid + /etc/subgid
+        # - BUILDAH_ISOLATION=chroot
+        # - storage.conf с driver="vfs"
+        # - USER build
+        image = "quay.io/buildah/stable"
+
+        privileged = false
+        allow_privilege_escalation = true
+        automount_service_account_token = false
+        cap_drop = ["ALL"]
+        cap_add = ["SETUID", "SETGID"]
+
+        pull_policy = ["if-not-present", "always"]
+        poll_timeout = 600
+
+        # Чтобы runner не упирался в корень ФС контейнера
+        builds_dir = "/tmp/builds"
+        logs_base_dir = "/tmp"
+        scripts_base_dir = "/tmp"
+
+        pre_get_sources_script = "mkdir -p /home/build /home/build/.config/containers /home/build/.local/share/containers /tmp/xdg /tmp/builds && chmod 700 /home/build /tmp/xdg"
+
+        [runners.kubernetes.node_selector]
+          role = "runner"
+
+        [runners.kubernetes.pod_annotations]
+          "container.apparmor.security.beta.kubernetes.io/build" = "unconfined"
+
+        # Pod-level security context
+        [runners.kubernetes.pod_security_context]
+          run_as_non_root = true
+          run_as_user = 1000
+          run_as_group = 1000
+          fs_group = 1000
+
+
+        # Writable HOME для rootless Buildah storage/config
+        [[runners.kubernetes.volumes.empty_dir]]
+          name = "build-home"
+          mount_path = "/home/build"
+
+        # Writable /tmp для XDG_RUNTIME_DIR, scripts, logs, builds
+        [[runners.kubernetes.volumes.empty_dir]]
+          name = "tmp-dir"
+          mount_path = "/tmp"
+
+        cpu_request    = "500m"
+        cpu_limit      = "1500m"
+        memory_request = "512Mi"
+        memory_limit   = "1500Mi"
+
+        cpu_limit_overwrite_max_allowed    = "1800m"
+        memory_limit_overwrite_max_allowed = "1800Mi"
+
+        # Seccomp через pod_spec — это документированный путь для патча PodSpec
+        [[runners.kubernetes.pod_spec]]
+          name = "build-seccomp-unconfined"
+          patch_type = "strategic"
+          patch = '''
+            containers:
+            - name: build
+              securityContext:
+                seccompProfile:
+                  type: Unconfined
+          '''
+
+resources:
+  requests:
+    memory: "128Mi"
+    cpu: "100m"
+  limits:
+    memory: "256Mi"
+    cpu: "200m"
