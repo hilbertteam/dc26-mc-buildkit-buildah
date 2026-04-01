@@ -10,11 +10,9 @@ terraform init
 echo "==> Применяем конфигурацию..."
 terraform apply
 
-echo ""
 echo "==> Получаем kubeconfig..."
 yc --profile otus managed-kubernetes cluster get-credentials \
   --name tsy-cluster --external --force
 
-echo ""
 echo "==> Проверяем узлы кластера..."
 kubectl get nodes
